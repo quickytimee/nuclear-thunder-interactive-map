@@ -9,3 +9,5 @@ datamine-update-report.md
 generated/southeastern_city_heightmap/southeastern_city_height_f32.bin
 generated/kamchatka_heightmap/kamchatka_height_f32.bin
 generated/northern_islands_heightmap/northern_islands_height_f32.bin
+.env
+__pycache__/

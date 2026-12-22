@@ -1582,7 +1582,7 @@
     // scenario names are translated from the data files instead (displayName),
     // so a data update never has to touch this dictionary.
     const I18N_DIRECTORY = "i18n/";
-    const I18N_SUPPORTED_LOCALES = ["en", "zh-CN", "ru"];
+    const I18N_SUPPORTED_LOCALES = ["en", "zh-CN", "ru", "id"];
     const I18N_FALLBACK_LOCALE = "en";
     const i18nPacks = {};
     let i18nLocale = I18N_FALLBACK_LOCALE;
@@ -2080,7 +2080,28 @@
         zoomSnap: 0.25,
         zoomControl: false
     });
+function lockMapBounds(map, mapBounds, fillViewport = true) {
+  const b = L.latLngBounds(mapBounds);
 
+  const applyLimits = () => {
+    const minZ = map.getBoundsZoom(b, fillViewport);
+    map.setMinZoom(minZ);
+    if (map._loaded && map.getZoom() < minZ) {
+      map.setZoom(minZ, { animate: false });
+    }
+  };
+
+  map.setMaxBounds(b);
+  map.options.maxBoundsViscosity = 1.0;
+  applyLimits();
+
+  window.addEventListener("resize", () => {
+    map.invalidateSize();
+    applyLimits();
+  });
+}
+
+lockMapBounds(map, bounds, true);
     const infoPanel = document.querySelector(".info-panel");
     const infoDrawerToggle = document.createElement("button");
     infoDrawerToggle.type = "button";
@@ -7249,6 +7270,6 @@
     });
 
 </script>
-
+<script src="custom_route.js"></script>
 </body>
 </html>
