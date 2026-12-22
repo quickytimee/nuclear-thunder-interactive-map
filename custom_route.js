@@ -1,10 +1,31 @@
 (() => {
     // =========================================================================
-    // NUCLEAR THUNDER: TAHAP 1+2+3+4 (FINAL)
-    // AUTO-TEAM + 60FPS MARKERS + BATTALION + HEADING A* + WEAPON RINGS + RESPAWN
+    // NUCLEAR THUNDER: NATIVE i18n (i18n/*.json via t())
+    // AUTO-TEAM + 60FPS MARKERS + BATTALION + HEADING A* + WEAPON RINGS + RESPAWN + WSO AI
     // =========================================================================
     const GRID_SIZE = 128;
     const POLL_MS = 250;
+
+    function tr(key, vars = {}) {
+        if (typeof t === "function") {
+            const val = t(key, vars);
+            if (val !== undefined && val !== null) return String(val);
+        }
+        return key;
+    }
+
+    function detectCurrentLang() {
+        const sels = document.querySelectorAll("select");
+        for (const sel of sels) {
+            const vals = Array.from(sel.options).map(o => String(o.value || "").toLowerCase());
+            if (vals.includes("en") && (vals.includes("zh-cn") || vals.includes("ru") || vals.includes("id"))) {
+                const v = String(sel.value || "en");
+                return v.toLowerCase().startsWith("zh") ? "zh-CN" : v.toLowerCase().slice(0, 2);
+            }
+        }
+        const hl = String(document.documentElement.lang || "en");
+        return hl.toLowerCase().startsWith("zh") ? "zh-CN" : hl.toLowerCase().slice(0, 2);
+    }
 
     const routeLayer = L.layerGroup().addTo(map);
     const threatRingsLayer = L.layerGroup().addTo(map);
@@ -23,6 +44,7 @@
 
     let playerMarker = null;
     let liveState = { connected: false, latlng: null, heading: 0, altM: 100, tasKmh: 900 };
+    let lastDisconnectKey = "tac.offline";
 
     let pickMode = null; // "start" | "target" | "sead" | null
     let startLatLng = null;
@@ -36,7 +58,6 @@
     let arrivedNotified = false;
     const destroyedSites = new Set();
 
-    // Timer respawn per situs (site.name -> { expiresAt, durationSec, label })
     const respawnTimers = new Map();
     const RESPAWN_DEFAULTS_SEC = {
         longSams: 300,
@@ -47,7 +68,6 @@
         ground: 180
     };
 
-    // Profil jarak efektif senjata (meter) untuk cincin pesawat
     const WEAPON_RANGES_M = {
         none: 0,
         agm65b: 8000,
@@ -57,7 +77,6 @@
         aim120b: 28000
     };
 
-    // State animasi 60 FPS (Player + Unit Persisten)
     let animRafId = null;
     let lastAnimTs = 0;
     let nextLiveUnitId = 1;
@@ -79,7 +98,7 @@
     const wsoState = { busy: false, lastCallTime: 0, lastHeading: null, lastCover: 0, lastOrigin: null };
     let lastRingDrawTime = 0;
 
-    // ---- 1. Style Panel UI + Rings + Respawn + Toast ------------------------
+    // ---- 1. Style Panel UI --------------------------------------------------
     const style = document.createElement("style");
     style.textContent = `
         .tactical-panel {
@@ -88,7 +107,7 @@
             left: 50%;
             transform: translateX(-50%);
             z-index: 1100;
-            width: min(465px, calc(100vw - 120px));
+            width: min(475px, calc(100vw - 120px));
             background: rgba(15, 17, 26, 0.95);
             border: 1px solid #4a5568;
             border-radius: 8px;
@@ -101,6 +120,7 @@
             display: flex;
             align-items: center;
             justify-content: space-between;
+            gap: 8px;
             padding: 7px 11px;
             border-bottom: 1px solid #2d3748;
             cursor: pointer;
@@ -111,6 +131,9 @@
             letter-spacing: 0.04em;
             text-transform: uppercase;
             color: #63b3ed;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
         .tactical-badge {
             font-size: 10px;
@@ -119,15 +142,33 @@
             border-radius: 4px;
             background: #2d3748;
             color: #a0aec0;
+            white-space: nowrap;
         }
         .tactical-badge.is-live { background: #22543d; color: #9ae6b4; }
         .tactical-body { padding: 9px 11px; display: flex; flex-direction: column; gap: 7px; }
         .tactical-panel.is-minimized .tactical-body { display: none; }
         .tactical-panel.is-minimized .tactical-header { border-bottom: 0; }
         .tactical-row { display: flex; gap: 6px; align-items: center; }
-        .tactical-row label { flex: 1; display: flex; flex-direction: column; gap: 2px; font-size: 10px; color: #a0aec0; font-weight: 700; }
+        .tactical-row label {
+            flex: 1;
+            min-width: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            font-size: 10px;
+            color: #a0aec0;
+            font-weight: 700;
+        }
+        .tactical-row label > span {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
         .tactical-row select, .tactical-row input {
-            padding: 4px 6px;
+            width: 100%;
+            box-sizing: border-box;
+            min-width: 0;
+            padding: 4px 5px;
             border: 1px solid #4a5568;
             border-radius: 4px;
             background: #202734;
@@ -136,7 +177,8 @@
         }
         .tactical-btn {
             flex: 1;
-            padding: 6px 6px;
+            min-width: 0;
+            padding: 6px 5px;
             border: 1px solid #4a5568;
             border-radius: 5px;
             background: #202734;
@@ -144,6 +186,8 @@
             font: 700 10.5px/1.2 inherit;
             cursor: pointer;
             white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
         .tactical-btn:hover { border-color: #63b3ed; }
         .tactical-btn:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -190,12 +234,14 @@
             display: flex;
             align-items: center;
             justify-content: space-between;
+            gap: 4px;
             padding: 3px 6px;
             border-radius: 4px;
             background: #1b2233;
             font-size: 10px;
             color: #a0aec0;
         }
+        .tac-bat-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .tac-bat-item strong { color: #edf2f7; font-size: 10.5px; }
         .tac-bat-item.is-low strong { color: #f6ad55; }
         .tac-bat-item.is-zero strong { color: #68d391; text-decoration: line-through; }
@@ -332,59 +378,57 @@
     panel.className = "tactical-panel";
     panel.innerHTML = `
         <div class="tactical-header" id="tac-toggle">
-            <strong>Tactical Auto-Route & WSO AI</strong>
-            <span class="tactical-badge" id="tac-badge">OFFLINE</span>
+            <strong id="tac-title"></strong>
+            <span class="tactical-badge" id="tac-badge"></span>
         </div>
         <div class="tactical-body">
             <div class="tactical-row">
-                <button type="button" class="tactical-btn" id="btn-live-wt">Live WT: OFF</button>
-                <button type="button" class="tactical-btn" id="btn-follow">Ikuti: OFF</button>
-                <button type="button" class="tactical-btn is-auto-on" id="btn-auto-reroute">Auto-Rute: ON</button>
-                <button type="button" class="tactical-btn is-auto-on" id="btn-rings" title="Cincin Radar/Lock/Rudal SAM real-time & jarak senjata">Rings: ON</button>
-                <button type="button" class="tactical-btn" id="btn-sead-mark" title="Klik situs SAM/Radar yang sudah hancur">SAM (0)</button>
+                <button type="button" class="tactical-btn" id="btn-live-wt"></button>
+                <button type="button" class="tactical-btn" id="btn-follow"></button>
+                <button type="button" class="tactical-btn is-auto-on" id="btn-auto-reroute"></button>
+                <button type="button" class="tactical-btn is-auto-on" id="btn-rings"></button>
+                <button type="button" class="tactical-btn" id="btn-sead-mark"></button>
             </div>
             <div class="tactical-row">
-                <label>Ancaman Musuh
+                <label style="flex:0.85"><span id="lbl-enemy"></span>
                     <select id="route-enemy">
-                        <option value="1">REDFOR</option>
-                        <option value="2">BLUFOR</option>
+                        <option value="1" id="opt-team-red"></option>
+                        <option value="2" id="opt-team-blue"></option>
                     </select>
                 </label>
-                <label>Mode Rute
+                <label style="flex:1.25"><span id="lbl-mode"></span>
                     <select id="route-mode">
-                        <option value="stealth">Stealth (Hindari SAM)</option>
-                        <option value="sead">SEAD (Agresif)</option>
+                        <option value="stealth" id="opt-mode-stealth"></option>
+                        <option value="sead" id="opt-mode-sead"></option>
                     </select>
                 </label>
-                <label>Senjata
+                <label style="flex:1.15"><span id="lbl-weapon"></span>
                     <select id="route-weapon">
                         <option value="agm65d" selected>AGM-65D (14km)</option>
                         <option value="agm65b">AGM-65B (8km)</option>
                         <option value="agm65g">AGM-65G (16km)</option>
                         <option value="agm88c">AGM-88C (35km)</option>
                         <option value="aim120b">AIM-120B (28km)</option>
-                        <option value="none">Off</option>
+                        <option value="none" id="opt-wep-off"></option>
                     </select>
                 </label>
-                <label>Alt (m)
+                <label style="flex:0.65"><span id="lbl-alt"></span>
                     <input type="number" id="route-alt" value="100" min="15" max="15000" step="50">
                 </label>
             </div>
             <div class="tac-battalion-bar" id="tac-battalion-bar"></div>
             <div class="tactical-row">
-                <button type="button" class="tactical-btn" id="btn-pick-start">1. Set Start</button>
-                <button type="button" class="tactical-btn" id="btn-pick-target">2. Set Target</button>
-                <button type="button" class="tactical-btn" id="btn-wso-auto">WSO Auto: OFF</button>
+                <button type="button" class="tactical-btn" id="btn-pick-start"></button>
+                <button type="button" class="tactical-btn" id="btn-pick-target"></button>
+                <button type="button" class="tactical-btn" id="btn-wso-auto"></button>
             </div>
             <div class="tactical-row">
-                <button type="button" class="tactical-btn is-primary" id="btn-calc-route">Hitung Rute</button>
-                <button type="button" class="tactical-btn is-ai" id="btn-ai-wso" disabled>Briefing WSO AI</button>
-                <button type="button" class="tactical-btn" id="btn-clear-route" style="flex:0.35">Reset</button>
+                <button type="button" class="tactical-btn is-primary" id="btn-calc-route"></button>
+                <button type="button" class="tactical-btn is-ai" id="btn-ai-wso" disabled></button>
+                <button type="button" class="tactical-btn" id="btn-clear-route" style="flex:0.38"></button>
             </div>
             <div class="tac-director-bar" id="tac-director" hidden></div>
-            <div class="tactical-status" id="tac-status">
-                Klik <b>Set Target</b> saat <b>Live WT: ON</b> (atau set Start & Target manual).
-            </div>
+            <div class="tactical-status" id="tac-status"></div>
             <div class="tactical-ai-box" id="tac-ai-box" hidden></div>
         </div>
     `;
@@ -396,6 +440,7 @@
     toastWrap.className = "tac-toast-wrap";
     document.body.appendChild(toastWrap);
 
+    const elTitle = panel.querySelector("#tac-title");
     const elBadge = panel.querySelector("#tac-badge");
     const elDirector = panel.querySelector("#tac-director");
     const elStatus = panel.querySelector("#tac-status");
@@ -417,6 +462,67 @@
     const selWeapon = panel.querySelector("#route-weapon");
     const inpAlt = panel.querySelector("#route-alt");
 
+    function applyLanguageUI(resetIdleStatus = false) {
+        elTitle.textContent = tr("tac.title");
+        btnLive.textContent = tr(liveEnabled ? "tac.liveOn" : "tac.liveOff");
+        btnFollow.textContent = tr(followPlane ? "tac.followOn" : "tac.followOff");
+        btnAutoReroute.textContent = tr(autoRerouteEnabled ? "tac.autoRouteOn" : "tac.autoRouteOff");
+        btnRings.textContent = tr(ringsEnabled ? "tac.ringsOn" : "tac.ringsOff");
+        btnSeadMark.textContent = tr("tac.samBtn", { n: destroyedSites.size });
+
+        panel.querySelector("#lbl-enemy").textContent = tr("tac.enemy");
+        panel.querySelector("#opt-team-red").textContent = tr("team.redfor");
+        panel.querySelector("#opt-team-blue").textContent = tr("team.blufor");
+        panel.querySelector("#lbl-mode").textContent = tr("tac.mode");
+        panel.querySelector("#lbl-weapon").textContent = tr("tac.weapon");
+        panel.querySelector("#lbl-alt").textContent = tr("tac.alt");
+        panel.querySelector("#opt-mode-stealth").textContent = tr("tac.modeStealth");
+        panel.querySelector("#opt-mode-sead").textContent = tr("tac.modeSead");
+        panel.querySelector("#opt-wep-off").textContent = tr("tac.wepOff");
+
+        btnStart.textContent = tr("tac.setStart");
+        btnTarget.textContent = tr("tac.setTarget");
+        btnWsoAuto.textContent = tr(wsoAutoEnabled ? "tac.wsoAutoOn" : "tac.wsoAutoOff");
+        btnCalc.textContent = tr("tac.calcRoute");
+        if (!wsoState.busy) btnAi.textContent = tr("tac.wsoBrief");
+        btnClear.textContent = tr("tac.reset");
+
+        if (!liveState.connected) {
+            elBadge.textContent = tr(lastDisconnectKey);
+        }
+        if (resetIdleStatus && !lastRouteSummary && !pickMode) {
+            elStatus.innerHTML = tr("tac.status.init");
+        }
+        renderBattalionBar();
+        updateDirectorBar();
+    }
+
+    // Otomatis refresh UI tepat setelah index.html selesai memuat file i18n/*.json baru
+    let lastTranslatedTitle = "";
+    function syncI18nNow() {
+        const titleNow = tr("tac.title");
+        if (titleNow !== lastTranslatedTitle) {
+            lastTranslatedTitle = titleNow;
+            applyLanguageUI(true);
+        }
+    }
+
+    const titleEl = document.querySelector("title");
+    if (titleEl) {
+        new MutationObserver(() => setTimeout(syncI18nNow, 20)).observe(titleEl, {
+            childList: true, characterData: true, subtree: true
+        });
+    }
+    new MutationObserver(() => setTimeout(syncI18nNow, 20)).observe(document.documentElement, {
+        attributes: true, attributeFilter: ["lang"]
+    });
+    document.addEventListener("change", (ev) => {
+        if (ev.target && ev.target.tagName === "SELECT") {
+            setTimeout(syncI18nNow, 150);
+            setTimeout(syncI18nNow, 450);
+        }
+    });
+
     panel.querySelector("#tac-toggle").addEventListener("click", () => {
         panel.classList.toggle("is-minimized");
     });
@@ -429,12 +535,8 @@
             ${subtitle ? `<div class="tac-toast-sub">${escapeHtml(subtitle)}</div>` : ""}
         `;
         toastWrap.prepend(node);
-        while (toastWrap.children.length > 3) {
-            toastWrap.lastElementChild.remove();
-        }
-        setTimeout(() => {
-            if (node.parentNode) node.remove();
-        }, durationMs);
+        while (toastWrap.children.length > 3) toastWrap.lastElementChild.remove();
+        setTimeout(() => { if (node.parentNode) node.remove(); }, durationMs);
     }
 
     function angleDiffDeg(a, b) {
@@ -458,8 +560,7 @@
         const [px, pz] = mapLatLngToWorld(ptLL);
         const [ax, az] = mapLatLngToWorld(aLL);
         const [bx, bz] = mapLatLngToWorld(bLL);
-        const dx = bx - ax;
-        const dz = bz - az;
+        const dx = bx - ax, dz = bz - az;
         const lenSq = dx * dx + dz * dz;
         if (lenSq < 1e-6) return Math.hypot(px - ax, pz - az);
         const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / lenSq));
@@ -480,20 +581,15 @@
         if (!Array.isArray(pts) || pts.length < 3) return pts;
         const out = [pts[0]];
         for (let i = 0; i < pts.length - 1; i++) {
-            const p0 = pts[i];
-            const p1 = pts[i + 1];
-            if (i > 0) {
-                out.push(L.latLng(0.75 * p0.lat + 0.25 * p1.lat, 0.75 * p0.lng + 0.25 * p1.lng));
-            }
-            if (i < pts.length - 2) {
-                out.push(L.latLng(0.25 * p0.lat + 0.75 * p1.lat, 0.25 * p0.lng + 0.75 * p1.lng));
-            }
+            const p0 = pts[i], p1 = pts[i + 1];
+            if (i > 0) out.push(L.latLng(0.75 * p0.lat + 0.25 * p1.lat, 0.75 * p0.lng + 0.25 * p1.lng));
+            if (i < pts.length - 2) out.push(L.latLng(0.25 * p0.lat + 0.75 * p1.lat, 0.25 * p0.lng + 0.75 * p1.lng));
         }
         out.push(pts[pts.length - 1]);
         return out;
     }
 
-    // ---- 2.5. Loop Interpolasi 60 FPS + Rings + Respawn Tick ---------------
+    // ---- 2.5. Loop Interpolasi 60 FPS + Rings ------------------------------
     function clearLiveUnitsPool() {
         liveUnitPool.forEach(u => liveUnitsLayer.removeLayer(u.marker));
         liveUnitPool.clear();
@@ -579,7 +675,6 @@
         threatRingsLayer.clearLayers();
         if (!ringsEnabled) return;
 
-        // Cincin jarak senjata pesawat (hijau putus-putus)
         const wepMeters = WEAPON_RANGES_M[selWeapon.value] || 0;
         if (playerLL && wepMeters > 0) {
             L.circle(playerLL, {
@@ -615,22 +710,20 @@
             const distToPlane = playerLL ? Math.hypot(ex - px, ez - pz) : 0;
             if (playerLL && distToPlane > maxDrawDistM + Math.max(em.radar, em.engagement)) continue;
 
-            // Cek apakah emitter terhalang bukit dari pesawat (LOS check sederhana)
             let masked = false;
             if (playerLL && terrainReadoutReady && distToPlane > 1500) {
                 const steps = 10;
                 const emH = em.groundH + (em.ship ? 20 : 10);
                 let maxElevRatio = -Infinity;
                 for (let s = 1; s < steps; s++) {
-                    const t = s / steps;
-                    const sLat = playerLL.lat + (emLL.lat - playerLL.lat) * t;
-                    const sLng = playerLL.lng + (emLL.lng - playerLL.lng) * t;
+                    const tStep = s / steps;
+                    const sLat = playerLL.lat + (emLL.lat - playerLL.lat) * tStep;
+                    const sLng = playerLL.lng + (emLL.lng - playerLL.lng) * tStep;
                     const sh = terrainHeightAtMapPoint(sLng, sLat) ?? grid.waterLevel;
-                    const ratio = (sh - estTargetH) / Math.max(1, distToPlane * t);
+                    const ratio = (sh - estTargetH) / Math.max(1, distToPlane * tStep);
                     if (ratio > maxElevRatio) maxElevRatio = ratio;
                 }
-                const targetRatio = (emH - estTargetH) / distToPlane;
-                if (maxElevRatio > targetRatio + 0.008) masked = true;
+                if (maxElevRatio > (emH - estTargetH) / distToPlane + 0.008) masked = true;
             }
 
             drawn++;
@@ -648,7 +741,6 @@
                 }).addTo(threatRingsLayer);
             }
             if (em.engagement > 0) {
-                // Ring jangkauan tembak (oranye)
                 L.circle(emLL, {
                     radius: metersToMapRadius(em.engagement),
                     color: "#ed8936",
@@ -659,7 +751,6 @@
                     interactive: false
                 }).addTo(threatRingsLayer);
 
-                // Ring No-Escape Zone / Lock ketat (~55% Rmax, merah)
                 L.circle(emLL, {
                     radius: metersToMapRadius(em.engagement * 0.55),
                     color: "#f56565",
@@ -673,7 +764,7 @@
         }
     }
 
-    // ---- 3. Auto-Detect Tim + Battalion Tracker + Respawn Tick + Kill Feed -
+    // ---- 3. Auto-Detect Tim + Battalion Tracker + Respawn + Kill Feed -------
     const hudCursor = { lastEvt: 0, lastDmg: 0 };
     const autoTeamState = { myTeam: null, enemyTeam: null, mapSig: null };
     const seenLiveSpotted = new Map();
@@ -688,9 +779,7 @@
         if (cat === "shortSams") return "shortSams";
         if (cat === "ewRadars") return "ewRadars";
         if (cat === "fleet") return "fleet";
-        if (["depots", "ammoDepots", "fuelDepots", "vehicleDepots", "strongpoints", "airfields"].includes(cat)) {
-            return "depots";
-        }
+        if (["depots", "ammoDepots", "fuelDepots", "vehicleDepots", "strongpoints", "airfields"].includes(cat)) return "depots";
         return "ground";
     }
 
@@ -711,9 +800,7 @@
         const era = selectedPresetId();
         const mapLabel = activeMapDefinition()?.label || "";
 
-        if (!forceReset && battalionState.team === enemyTeam && battalionState.era === era && battalionState.mapLabel === mapLabel && battalionState.sites.size > 0) {
-            return;
-        }
+        if (!forceReset && battalionState.team === enemyTeam && battalionState.era === era && battalionState.mapLabel === mapLabel && battalionState.sites.size > 0) return;
 
         battalionState.team = enemyTeam;
         battalionState.era = era;
@@ -733,13 +820,9 @@
             }));
             const isAlreadyDead = destroyedSites.has(site.name);
             battalionState.sites.set(site.name, {
-                site,
-                cat,
-                bucket: bucketForCategory(cat),
+                site, cat, bucket: bucketForCategory(cat),
                 siteNameNorm: normToken(siteDisplayName(site)),
-                totalUnits,
-                remainingUnits: isAlreadyDead ? 0 : totalUnits,
-                unitKeys
+                totalUnits, remainingUnits: isAlreadyDead ? 0 : totalUnits, unitKeys
             });
         });
         renderBattalionBar();
@@ -748,12 +831,12 @@
 
     function renderBattalionBar() {
         const labels = [
-            ["longSams", "SAM Jauh"],
-            ["shortSams", "SAM Dekat"],
-            ["ewRadars", "Radar EW"],
-            ["depots", "Depot/Base"],
-            ["fleet", "Kapal"],
-            ["ground", "Konvoi/Lain"]
+            ["longSams", tr("tac.bat.longSam")],
+            ["shortSams", tr("tac.bat.shortSam")],
+            ["ewRadars", tr("tac.bat.radar")],
+            ["depots", tr("tac.bat.depot")],
+            ["fleet", tr("tac.bat.fleet")],
+            ["ground", tr("tac.bat.ground")]
         ];
         const counts = {};
         labels.forEach(([k]) => { counts[k] = { rem: 0, tot: 0 }; });
@@ -768,19 +851,21 @@
         elBattalion.innerHTML = labels.map(([k, label]) => {
             const { rem, tot } = counts[k];
             const cls = tot > 0 && rem === 0 ? "is-zero" : (rem < tot ? "is-low" : "");
-            return `<div class="tac-bat-item ${cls}"><span>${label}</span><strong>${rem}/${tot}</strong></div>`;
+            return `<div class="tac-bat-item ${cls}"><span>${escapeHtml(label)}</span><strong>${rem}/${tot}</strong></div>`;
         }).join("");
     }
 
-    const battalionBootTimer = setInterval(() => {
-        if (Array.isArray(globalSiteData) && globalSiteData.length) {
+    // Boot: tunggu i18n JSON & globalSiteData selesai dimuat
+    const bootTimer = setInterval(() => {
+        syncI18nNow();
+        if (Array.isArray(globalSiteData) && globalSiteData.length && tr("tac.title") !== "tac.title") {
+            applyLanguageUI(true);
             initBattalionState(true);
             renderThreatAndWeaponRings(liveState.connected ? liveState.latlng : null);
-            clearInterval(battalionBootTimer);
+            clearInterval(bootTimer);
         }
-    }, 600);
+    }, 250);
 
-    // Tick countdown respawn tiap detik
     setInterval(() => {
         if (!respawnTimers.size) return;
         const now = Date.now();
@@ -794,7 +879,7 @@
                 const entry = battalionState.sites.get(siteName);
                 if (entry) entry.remainingUnits = entry.totalUnits;
                 anyExpired = true;
-                showToast(`↻ Respawn: ${info.label}`, "Situs aktif kembali sebagai ancaman.", "warn", 5000);
+                showToast(tr("tac.toast.respawnTitle", { label: info.label }), tr("tac.toast.respawnSub"), "warn", 5000);
             } else {
                 const el = document.querySelector(`[data-respawn-site="${CSS.escape(siteName)}"]`);
                 if (el) el.textContent = `✕ ${formatCountdown(remSec)}`;
@@ -806,7 +891,7 @@
             renderDestroyedMarkers();
             renderThreatAndWeaponRings(liveState.connected ? liveState.latlng : null);
             if (targetLatLng && (startLatLng || liveState.connected)) {
-                computeAndDrawRoute({ isAuto: true, reason: "SAM respawn" });
+                computeAndDrawRoute({ isAuto: true, reason: tr("tac.reason.samRespawn") });
             }
         }
     }, 1000);
@@ -814,9 +899,7 @@
     function parseColorRgb(colorStr) {
         const s = String(colorStr || "").trim();
         if (s.startsWith("#")) {
-            const hex = s.length === 4
-                ? s.slice(1).split("").map(c => c + c).join("")
-                : s.slice(1, 7);
+            const hex = s.length === 4 ? s.slice(1).split("").map(c => c + c).join("") : s.slice(1, 7);
             const n = parseInt(hex, 16);
             if (!Number.isNaN(n)) return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
         }
@@ -836,7 +919,9 @@
 
     function syncEnemyDropdowns(enemyTeam, skipTopSelect = false) {
         const targetVal = String(enemyTeam);
-        const targetLabel = enemyTeam === 1 ? "REDFOR" : "BLUFOR";
+        const redRe = /redfor|красн|红方/i;
+        const blueRe = /blufor|син|蓝方/i;
+        const targetRe = enemyTeam === 1 ? redRe : blueRe;
 
         if (!skipTopSelect && selEnemy.value !== targetVal) {
             selEnemy.value = targetVal;
@@ -846,11 +931,11 @@
         document.querySelectorAll("select").forEach(sel => {
             if (sel === selEnemy || sel === selWeapon || sel === selMode) return;
             const opts = Array.from(sel.options);
-            const hasRed = opts.some(o => /redfor/i.test(o.textContent));
-            const hasBlue = opts.some(o => /blufor/i.test(o.textContent));
-            if (!hasRed || !hasBlue) return;
+            const hasRed = opts.some(o => redRe.test(o.textContent) || o.value === "1");
+            const hasBlue = opts.some(o => blueRe.test(o.textContent) || o.value === "2");
+            if (opts.length !== 2 || !hasRed || !hasBlue) return;
 
-            const matchOpt = opts.find(o => new RegExp(targetLabel, "i").test(o.textContent));
+            const matchOpt = opts.find(o => targetRe.test(o.textContent) || o.value === targetVal);
             if (matchOpt && sel.value !== matchOpt.value) {
                 sel.value = matchOpt.value;
                 sel.dispatchEvent(new Event("change", { bubbles: true }));
@@ -915,16 +1000,12 @@
 
             const ll = wtNormToLatLng(o.x, o.y, info);
             const [ox, oz] = mapLatLngToWorld(ll);
-            let bestTeam = null;
-            let bestDist = o.type === "airfield" ? 6500 : 3500;
+            let bestTeam = null, bestDist = o.type === "airfield" ? 6500 : 3500;
 
             for (const site of globalSiteData) {
                 if (!site.world_pos || (site.team !== 1 && site.team !== 2)) continue;
                 const d = Math.hypot(site.world_pos[0] - ox, site.world_pos[2] - oz);
-                if (d < bestDist) {
-                    bestDist = d;
-                    bestTeam = site.team;
-                }
+                if (d < bestDist) { bestDist = d; bestTeam = site.team; }
             }
             if (bestTeam) {
                 const myCandidate = rel === "friendly" ? bestTeam : (bestTeam === 1 ? 2 : 1);
@@ -939,17 +1020,13 @@
             const [px, pz] = mapLatLngToWorld(playerLatLng);
             const airfields = globalSiteData.filter(s => s.world_pos && operationalCategory(s) === "airfields");
             const pool = airfields.length ? airfields : globalSiteData.filter(s => s.world_pos);
-            let minRed = Infinity;
-            let minBlue = Infinity;
-
+            let minRed = Infinity, minBlue = Infinity;
             pool.forEach(s => {
                 const d = Math.hypot(s.world_pos[0] - px, s.world_pos[2] - pz);
                 if (s.team === 1 && d < minRed) minRed = d;
                 if (s.team === 2 && d < minBlue) minBlue = d;
             });
-            if (minRed !== Infinity || minBlue !== Infinity) {
-                detectedMyTeam = minRed <= minBlue ? 1 : 2;
-            }
+            if (minRed !== Infinity || minBlue !== Infinity) detectedMyTeam = minRed <= minBlue ? 1 : 2;
         }
 
         if (!detectedMyTeam) return;
@@ -960,10 +1037,10 @@
         syncEnemyDropdowns(autoTeamState.enemyTeam);
         initBattalionState(true);
 
-        const myLabel = autoTeamState.myTeam === 1 ? "REDFOR" : "BLUFOR";
-        const enemyLabel = autoTeamState.enemyTeam === 1 ? "REDFOR" : "BLUFOR";
-        elStatus.innerHTML = `Auto-Tim aktif: kamu di <b>${myLabel}</b> · Ancaman dikunci ke <b style="color:#fc8181">${enemyLabel}</b>.`;
-        showToast(`Match Terdeteksi: ${myLabel}`, `Semua ancaman & batalyon dikunci ke ${enemyLabel}.`, "info");
+        const myLabel = tr(autoTeamState.myTeam === 1 ? "team.redfor" : "team.blufor");
+        const enemyLabel = tr(autoTeamState.enemyTeam === 1 ? "team.redfor" : "team.blufor");
+        elStatus.innerHTML = tr("tac.status.autoTeam", { my: myLabel, enemy: enemyLabel });
+        showToast(tr("tac.toast.matchTitle", { my: myLabel }), tr("tac.toast.matchSub", { enemy: enemyLabel }), "info");
     }
 
     function advanceHudCursor(hudmsg) {
@@ -980,8 +1057,7 @@
         if (!vNorm || !battalionState.sites.size) return null;
 
         const [px, pz] = playerLatLng ? mapLatLngToWorld(playerLatLng) : [0, 0];
-        let bestEntry = null;
-        let bestScore = -1;
+        let bestEntry = null, bestScore = -1;
 
         const isLongSamKw = /\b(s 300|s300|patriot|buk|hawk|mim 104|hq 9|sam radar)\b/.test(vNorm);
         const isShortSamKw = /\b(pantsir|tor|osa|strela|roland|adats|tunguska|shilka|gepard|lav ad|flarak|ito|crotale|zsu|spaa|aaa|aa)\b/.test(vNorm);
@@ -994,15 +1070,10 @@
 
             let score = 0;
             for (const uk of entry.unitKeys) {
-                if (uk.disp && (vNorm.includes(uk.disp) || uk.disp.includes(vNorm))) {
-                    score = Math.max(score, 100);
-                } else if (uk.raw && (vNorm.includes(uk.raw) || uk.raw.includes(vNorm))) {
-                    score = Math.max(score, 90);
-                }
+                if (uk.disp && (vNorm.includes(uk.disp) || uk.disp.includes(vNorm))) score = Math.max(score, 100);
+                else if (uk.raw && (vNorm.includes(uk.raw) || uk.raw.includes(vNorm))) score = Math.max(score, 90);
             }
-            if (score === 0 && entry.siteNameNorm && vNorm.includes(entry.siteNameNorm)) {
-                score = 70;
-            }
+            if (score === 0 && entry.siteNameNorm && vNorm.includes(entry.siteNameNorm)) score = 70;
             if (score === 0) {
                 if (isLongSamKw && entry.bucket === "longSams") score = 55;
                 else if (isShortSamKw && entry.bucket === "shortSams") score = 55;
@@ -1016,11 +1087,7 @@
                 const distKm = Math.hypot(entry.site.world_pos[0] - px, entry.site.world_pos[2] - pz) / 1000;
                 score += Math.max(0, 25 - distKm * 0.5);
             }
-
-            if (score > bestScore) {
-                bestScore = score;
-                bestEntry = entry;
-            }
+            if (score > bestScore) { bestScore = score; bestEntry = entry; }
         });
         return bestEntry;
     }
@@ -1036,10 +1103,10 @@
             const msg = String(d.msg || "").trim();
             if (!msg) return;
 
-            const m = msg.match(/(?:destroyed|has destroyed|wrecked|menghancurkan|уничтожил)\s+(.+)$/i);
+            const m = msg.match(/(?:destroyed|has destroyed|wrecked|menghancurkan|уничтожил|摧毁了|击毁了)\s*(.+)$/i);
             if (!m) return;
 
-            const victim = m[1].replace(/["'.]+$/g, "").replace(/^["']+/, "").trim();
+            const victim = m[1].replace(/["'.。]+$/g, "").replace(/^["']+/, "").trim();
             if (!victim) return;
 
             const matched = matchSiteForKill(victim, playerLatLng);
@@ -1059,10 +1126,10 @@
             }
 
             showToast(
-                `✓ Hancur: ${victim}`,
+                tr("tac.toast.killTitle", { victim }),
                 isFullyDead
-                    ? `${siteLabel} HABIS — timer respawn aktif`
-                    : `${siteLabel} · Sisa unit situs: ${matched.remainingUnits}/${matched.totalUnits}`,
+                    ? tr("tac.toast.killDead", { site: siteLabel })
+                    : tr("tac.toast.killRem", { site: siteLabel, rem: matched.remainingUnits, tot: matched.totalUnits }),
                 "kill",
                 5500
             );
@@ -1073,7 +1140,7 @@
         renderThreatAndWeaponRings(playerLatLng || (liveState.connected ? liveState.latlng : null));
 
         if (needRouteRecalc && (startLatLng || liveState.connected) && targetLatLng) {
-            computeAndDrawRoute({ isAuto: true, reason: "SAM/Radar hancur" });
+            computeAndDrawRoute({ isAuto: true, reason: tr("tac.reason.samDead") });
         }
     }
 
@@ -1103,22 +1170,20 @@
         const low = iconRaw.toLowerCase();
 
         if (o.type === "aircraft") {
-            if (/heli/.test(low)) return { code: "HELI", label: "Helikopter", kind: "heli", threat: false };
-            if (/bomber/.test(low)) return { code: "BMB", label: "Bomber", kind: "plane", threat: false };
-            if (/assault|strike/.test(low)) return { code: "CAS", label: "Attacker/CAS", kind: "plane", threat: false };
-            return { code: "JET", label: "Pesawat Tempur", kind: "plane", threat: false };
+            if (/heli/.test(low)) return { code: "HELI", label: tr("tac.unit.heli"), kind: "heli", threat: false };
+            if (/bomber/.test(low)) return { code: "BMB", label: tr("tac.unit.bomber"), kind: "plane", threat: false };
+            if (/assault|strike/.test(low)) return { code: "CAS", label: tr("tac.unit.cas"), kind: "plane", threat: false };
+            return { code: "JET", label: tr("tac.unit.jet"), kind: "plane", threat: false };
         }
-        if (/airdef|spaa|aaa|sam|radar|flak/.test(low)) {
-            return { code: "AAA", label: "SPAA / SAM (Anti-Udara)", kind: "aa", threat: true };
-        }
+        if (/airdef|spaa|aaa|sam|radar|flak/.test(low)) return { code: "AAA", label: tr("tac.unit.aa"), kind: "aa", threat: true };
         if (/carrier|battleship|cruiser|destroyer|frigate|ship|boat/.test(low)) {
             const code = /destroyer/.test(low) ? "DD" : /cruiser/.test(low) ? "CC" : /carrier/.test(low) ? "CV" : "SHIP";
-            return { code, label: `Kapal Perang (${iconRaw || "Ship"})`, kind: "ship", threat: true };
+            return { code, label: tr("tac.unit.ship", { raw: iconRaw || "Ship" }), kind: "ship", threat: true };
         }
-        if (/heavytank|mediumtank/.test(low)) return { code: "MBT", label: "Tank (MBT)", kind: "tank", threat: false };
-        if (/tankdestroyer|spg/.test(low)) return { code: "TD", label: "Tank Destroyer / SPG", kind: "tank", threat: false };
-        if (/lighttank|wheeled|tracked|apc|ifv/.test(low)) return { code: "IFV", label: "Kendaraan Lapis Baja", kind: "ifv", threat: false };
-        if (/structure|bunker|pillbox|artillery/.test(low)) return { code: "STR", label: "Struktur / Artileri", kind: "str", threat: false };
+        if (/heavytank|mediumtank/.test(low)) return { code: "MBT", label: tr("tac.unit.tank"), kind: "tank", threat: false };
+        if (/tankdestroyer|spg/.test(low)) return { code: "TD", label: tr("tac.unit.td"), kind: "tank", threat: false };
+        if (/lighttank|wheeled|tracked|apc|ifv/.test(low)) return { code: "IFV", label: tr("tac.unit.ifv"), kind: "ifv", threat: false };
+        if (/structure|bunker|pillbox|artillery/.test(low)) return { code: "STR", label: tr("tac.unit.str"), kind: "str", threat: false };
 
         if (Array.isArray(globalSiteData) && globalSiteData.length) {
             const [ox, oz] = mapLatLngToWorld(ll);
@@ -1130,13 +1195,14 @@
             }
             if (bestSite) {
                 const cat = operationalCategory(bestSite);
-                if (cat === "longSams") return { code: "SAM", label: `SAM Jauh (${siteDisplayName(bestSite)})`, kind: "aa", threat: true };
-                if (cat === "shortSams") return { code: "AAA", label: `SAM/SPAA (${siteDisplayName(bestSite)})`, kind: "aa", threat: true };
-                if (cat === "ewRadars") return { code: "RDR", label: `Radar EW (${siteDisplayName(bestSite)})`, kind: "aa", threat: true };
-                if (cat === "fleet") return { code: "SHIP", label: `Kapal (${siteDisplayName(bestSite)})`, kind: "ship", threat: true };
+                const sName = siteDisplayName(bestSite);
+                if (cat === "longSams") return { code: "SAM", label: tr("tac.unit.longSam", { site: sName }), kind: "aa", threat: true };
+                if (cat === "shortSams") return { code: "AAA", label: tr("tac.unit.shortSam", { site: sName }), kind: "aa", threat: true };
+                if (cat === "ewRadars") return { code: "RDR", label: tr("tac.unit.radar", { site: sName }), kind: "aa", threat: true };
+                if (cat === "fleet") return { code: "SHIP", label: tr("tac.unit.shipSite", { site: sName }), kind: "ship", threat: true };
             }
         }
-        return { code: "GND", label: iconRaw || "Kendaraan Darat", kind: "ifv", threat: false };
+        return { code: "GND", label: iconRaw || tr("tac.unit.ground"), kind: "ifv", threat: false };
     }
 
     function unitSvgByKind(kind, color, headingDeg = 0) {
@@ -1156,14 +1222,14 @@
         const distM = Math.hypot(x2 - x1, z2 - z1);
         const bearing = (Math.atan2(x2 - x1, z2 - z1) * 180 / Math.PI + 360) % 360;
         const rel = angleDiffDeg(bearing, playerHeadingDeg);
-        let dir = "Depan";
-        if (rel >= 25 && rel < 70) dir = "Kanan Depan";
-        else if (rel >= 70 && rel < 115) dir = "Kanan";
-        else if (rel >= 115 && rel <= 180) dir = "Kanan Belakang";
-        else if (rel <= -25 && rel > -70) dir = "Kiri Depan";
-        else if (rel <= -70 && rel > -115) dir = "Kiri";
-        else if (rel <= -115) dir = "Kiri Belakang";
-        return { distM, bearing: Math.round(bearing), rel, dir };
+        let dirKey = "tac.rel.front";
+        if (rel >= 25 && rel < 70) dirKey = "tac.rel.frontRight";
+        else if (rel >= 70 && rel < 115) dirKey = "tac.rel.right";
+        else if (rel >= 115 && rel <= 180) dirKey = "tac.rel.rearRight";
+        else if (rel <= -25 && rel > -70) dirKey = "tac.rel.frontLeft";
+        else if (rel <= -70 && rel > -115) dirKey = "tac.rel.left";
+        else if (rel <= -115) dirKey = "tac.rel.rearLeft";
+        return { distM, bearing: Math.round(bearing), rel, dir: tr(dirKey) };
     }
 
     function renderLiveOtherUnits(objs, info, playerObj, playerLatLng, playerHeading) {
@@ -1189,9 +1255,9 @@
             count++;
 
             const nav = playerLatLng ? bearingAndClockText(playerLatLng, ll, playerHeading) : null;
-            const sideLabel = rel === "enemy" ? "MUSUH" : rel === "friendly" ? "SEKUTU" : "UNIT";
+            const sideLabel = rel === "enemy" ? tr("tac.side.enemy") : rel === "friendly" ? tr("tac.side.ally") : tr("tac.side.unit");
             const distTxt = nav ? ` · ${(nav.distM / 1000).toFixed(1)} km (${String(nav.bearing).padStart(3, "0")}°)` : "";
-            const tipHtml = `<b>[${sideLabel}] ${escapeHtml(cls.label)}</b>${escapeHtml(distTxt)}`;
+            const tipHtml = `<b>[${escapeHtml(sideLabel)}] ${escapeHtml(cls.label)}</b>${escapeHtml(distTxt)}`;
 
             const maxSnapPx = o.type === "aircraft" ? IMG_SIZE * 0.045 : IMG_SIZE * 0.015;
             let bestExisting = null, bestDist = maxSnapPx;
@@ -1204,10 +1270,8 @@
 
             if (bestExisting) {
                 matchedPoolIds.add(bestExisting.id);
-                bestExisting.targetLat = ll.lat;
-                bestExisting.targetLng = ll.lng;
-                bestExisting.targetHdg = hdg;
-                bestExisting.lastSeen = now;
+                bestExisting.targetLat = ll.lat; bestExisting.targetLng = ll.lng;
+                bestExisting.targetHdg = hdg; bestExisting.lastSeen = now;
                 if (bestExisting.marker.getTooltip()) bestExisting.marker.setTooltipContent(tipHtml);
             } else {
                 const isEnemyThreat = rel === "enemy" && cls.threat;
@@ -1215,8 +1279,7 @@
                     icon: L.divIcon({
                         className: "wt-unit-marker",
                         html: `<div class="wt-unit-badge${isEnemyThreat ? " is-threat" : ""}" style="border-color:${escapeHtml(color)}">${unitSvgByKind(cls.kind, color, hdg)}</div><div class="wt-unit-tag" style="color:${escapeHtml(color)}">${escapeHtml(cls.code)}</div>`,
-                        iconSize: [24, 30],
-                        iconAnchor: [12, 12]
+                        iconSize: [24, 30], iconAnchor: [12, 12]
                     }),
                     zIndexOffset: o.type === "aircraft" ? 1650 : (isEnemyThreat ? 1550 : 1400)
                 }).addTo(liveUnitsLayer);
@@ -1237,8 +1300,8 @@
                 if (!seenLiveSpotted.has(spotKey)) {
                     seenLiveSpotted.set(spotKey, now);
                     showToast(
-                        `[!] ${cls.label} Terdeteksi`,
-                        `${(nav.distM / 1000).toFixed(1)} km · Arah ${String(nav.bearing).padStart(3, "0")}° (${nav.dir})`,
+                        tr("tac.toast.spotTitle", { label: cls.label }),
+                        tr("tac.toast.spotSub", { km: (nav.distM / 1000).toFixed(1), brg: String(nav.bearing).padStart(3, "0"), dir: nav.dir }),
                         cls.threat ? "danger" : "warn",
                         4200
                     );
@@ -1277,9 +1340,9 @@
         }
         const nav = bearingAndClockText(liveState.latlng, lookahead, liveState.heading);
         const hdgTxt = String(nav.bearing).padStart(3, "0");
-        let turnTxt = `ON CRS ${hdgTxt}°`;
-        if (nav.rel > 10) turnTxt = `KANAN ${Math.round(nav.rel)}° → HDG ${hdgTxt}°`;
-        else if (nav.rel < -10) turnTxt = `KIRI ${Math.round(-nav.rel)}° → HDG ${hdgTxt}°`;
+        let turnTxt = tr("tac.dir.onCrs", { hdg: hdgTxt });
+        if (nav.rel > 10) turnTxt = tr("tac.dir.right", { deg: Math.round(nav.rel), hdg: hdgTxt });
+        else if (nav.rel < -10) turnTxt = tr("tac.dir.left", { deg: Math.round(-nav.rel), hdg: hdgTxt });
 
         const cover = getCoverAtLatLng(liveState.latlng);
         const plannedAlt = Math.max(15, Number(inpAlt.value) || 100);
@@ -1288,12 +1351,13 @@
             : threatGridCache.waterLevel;
         const estAgl = Math.max(0, Math.round(liveState.altM - groundM));
         const tooHigh = cover >= 1 && estAgl > plannedAlt + 90;
+        const dropTxt = tooHigh ? tr("tac.dir.dropAlt") : "";
 
         const zoneBadge = cover === 2
-            ? `<span style="color:#fc8181">⚠ ZONA SAM${tooHigh ? " · TURUN!" : ""}</span>`
+            ? `<span style="color:#fc8181">${escapeHtml(tr("tac.dir.zoneSam") + dropTxt)}</span>`
             : cover === 1
-                ? `<span style="color:#f6e05e">◉ RADAR${tooHigh ? " · TURUN!" : ""}</span>`
-                : `<span style="color:#68d391">✓ AMAN</span>`;
+                ? `<span style="color:#f6e05e">${escapeHtml(tr("tac.dir.zoneRadar") + dropTxt)}</span>`
+                : `<span style="color:#68d391">${escapeHtml(tr("tac.dir.zoneSafe"))}</span>`;
 
         elDirector.innerHTML = `<span>${escapeHtml(turnTxt)}</span><span>${zoneBadge} · AGL ~${estAgl}m</span>`;
     }
@@ -1306,7 +1370,7 @@
         if (Math.hypot(tx - px, tz - pz) < 1200) {
             if (!arrivedNotified) {
                 arrivedNotified = true;
-                showToast("✓ Target Tercapai", "Jarak < 1,2 km. Auto-rute dijeda.", "kill", 4500);
+                showToast(tr("tac.toast.arrivedTitle"), tr("tac.toast.arrivedSub"), "kill", 4500);
             }
             return;
         }
@@ -1322,7 +1386,11 @@
         const samChanged = dSig !== rerouteState.lastDestroyedSig;
 
         if (samChanged || offCourseMeters >= 450 || (hdgChanged && movedMeters >= 180) || movedMeters >= 1000) {
-            const reason = samChanged ? "SAM berubah" : offCourseMeters >= 450 ? `Melenceng ${(offCourseMeters / 1000).toFixed(1)} km` : hdgChanged ? "Belok mengikuti hidung" : "";
+            const reason = samChanged
+                ? tr("tac.reason.samChanged")
+                : offCourseMeters >= 450
+                    ? tr("tac.reason.offCourse", { km: (offCourseMeters / 1000).toFixed(1) })
+                    : hdgChanged ? tr("tac.reason.turn") : "";
             computeAndDrawRoute({ isAuto: true, reason });
         }
     }
@@ -1337,7 +1405,7 @@
         const [px, pz] = mapLatLngToWorld(liveState.latlng);
         const moved = wsoState.lastOrigin ? Math.hypot(px - wsoState.lastOrigin[0], pz - wsoState.lastOrigin[1]) : 9999;
 
-        if ((cover === 2 && wsoState.lastCover < 2) || hdgShift >= 35 || moved >= 2500 || reason.includes("SAM")) {
+        if ((cover === 2 && wsoState.lastCover < 2) || hdgShift >= 35 || moved >= 2500 || /sam|зрк|防空/i.test(reason)) {
             wsoState.lastCallTime = now;
             wsoState.lastHeading = liveState.heading;
             wsoState.lastCover = cover;
@@ -1354,10 +1422,10 @@
             const live = await res.json();
 
             if (!live || !live.connected) {
-                clearLiveUnitsPool(); resetMatchSession(); setLiveDisconnected("Menunggu War Thunder..."); return;
+                clearLiveUnitsPool(); resetMatchSession(); setLiveDisconnected("tac.status.waitWt"); return;
             }
             if (!live.inMatch || !Array.isArray(live.mapObj)) {
-                clearLiveUnitsPool(); resetMatchSession(); setLiveDisconnected("WT aktif (di hangar)"); return;
+                clearLiveUnitsPool(); resetMatchSession(); setLiveDisconnected("tac.status.hangar"); return;
             }
 
             const objs = live.mapObj;
@@ -1368,7 +1436,7 @@
             if (!player || !Number.isFinite(player.x) || !Number.isFinite(player.y)) {
                 clearLiveUnitsPool(); playerAnim.active = false;
                 processHudKillFeed(live.hudmsg, null);
-                setLiveDisconnected("WT aktif (menunggu spawn)"); return;
+                setLiveDisconnected("tac.status.waitSpawn"); return;
             }
 
             const latlng = wtNormToLatLng(player.x, player.y, info);
@@ -1381,10 +1449,10 @@
             const tasKmh = Number(state?.["TAS, km/h"]) || 900;
 
             const unitCount = renderLiveOtherUnits(objs, info, player, latlng, heading);
-            const teamTag = autoTeamState.myTeam === 1 ? "REDFOR" : autoTeamState.myTeam === 2 ? "BLUFOR" : "LIVE";
+            const teamTag = autoTeamState.myTeam === 1 ? tr("team.redfor") : autoTeamState.myTeam === 2 ? tr("team.blufor") : "LIVE";
 
             liveState = { connected: true, latlng, heading, altM, tasKmh };
-            elBadge.textContent = `${teamTag} · ${Math.round(altM)}m · ${Math.round(iasKmh)} km/h · ${unitCount} unit`;
+            elBadge.textContent = `${teamTag} · ${Math.round(altM)}m · ${Math.round(iasKmh)} km/h · ${unitCount} ${tr("tac.unitCount")}`;
             elBadge.classList.add("is-live");
 
             const jumpedFar = playerAnim.active && Math.hypot(latlng.lat - playerAnim.currLat, latlng.lng - playerAnim.currLng) > IMG_SIZE * 0.12;
@@ -1401,23 +1469,24 @@
             updateDirectorBar();
             maybeAutoReroute();
         } catch (err) {
-            setLiveDisconnected("Server proxy error");
+            setLiveDisconnected("tac.status.proxyErr");
         } finally {
             isPolling = false;
         }
     }
 
-    function setLiveDisconnected(label) {
+    function setLiveDisconnected(msgKey) {
         liveState.connected = false;
         playerAnim.active = false;
-        elBadge.textContent = label;
+        lastDisconnectKey = msgKey;
+        elBadge.textContent = tr(msgKey);
         elBadge.classList.remove("is-live");
         elDirector.hidden = true;
     }
 
     btnLive.addEventListener("click", () => {
         liveEnabled = !liveEnabled;
-        btnLive.textContent = liveEnabled ? "Live WT: ON" : "Live WT: OFF";
+        btnLive.textContent = tr(liveEnabled ? "tac.liveOn" : "tac.liveOff");
         btnLive.classList.toggle("is-live-on", liveEnabled);
         if (liveEnabled) {
             startSmoothLoop(); pollWarThunder();
@@ -1425,43 +1494,43 @@
         } else {
             clearInterval(liveTimer); stopSmoothLoop();
             liveLayer.clearLayers(); clearLiveUnitsPool();
-            playerMarker = null; resetMatchSession(); setLiveDisconnected("OFFLINE");
+            playerMarker = null; resetMatchSession(); setLiveDisconnected("tac.offline");
         }
     });
 
     btnFollow.addEventListener("click", () => {
         followPlane = !followPlane;
-        btnFollow.textContent = followPlane ? "Ikuti: ON" : "Ikuti: OFF";
+        btnFollow.textContent = tr(followPlane ? "tac.followOn" : "tac.followOff");
         btnFollow.classList.toggle("is-active", followPlane);
     });
 
     btnAutoReroute.addEventListener("click", () => {
         autoRerouteEnabled = !autoRerouteEnabled;
-        btnAutoReroute.textContent = autoRerouteEnabled ? "Auto-Rute: ON" : "Auto-Rute: OFF";
+        btnAutoReroute.textContent = tr(autoRerouteEnabled ? "tac.autoRouteOn" : "tac.autoRouteOff");
         btnAutoReroute.classList.toggle("is-auto-on", autoRerouteEnabled);
         if (autoRerouteEnabled && liveState.connected && targetLatLng) {
             startLatLng = null;
-            computeAndDrawRoute({ isAuto: true, reason: "Auto-Rute aktif" });
+            computeAndDrawRoute({ isAuto: true, reason: tr("tac.reason.autoOn") });
         }
     });
 
     btnRings.addEventListener("click", () => {
         ringsEnabled = !ringsEnabled;
-        btnRings.textContent = ringsEnabled ? "Rings: ON" : "Rings: OFF";
+        btnRings.textContent = tr(ringsEnabled ? "tac.ringsOn" : "tac.ringsOff");
         btnRings.classList.toggle("is-auto-on", ringsEnabled);
         renderThreatAndWeaponRings(liveState.connected ? liveState.latlng : null);
     });
 
     btnWsoAuto.addEventListener("click", () => {
         wsoAutoEnabled = !wsoAutoEnabled;
-        btnWsoAuto.textContent = wsoAutoEnabled ? "WSO Auto: ON" : "WSO Auto: OFF";
+        btnWsoAuto.textContent = tr(wsoAutoEnabled ? "tac.wsoAutoOn" : "tac.wsoAutoOff");
         btnWsoAuto.classList.toggle("is-ai", wsoAutoEnabled);
-        if (wsoAutoEnabled) showToast("WSO Auto Aktif", "Gemini koreksi otomatis saat belok besar/masuk SAM (25d).", "info", 4200);
+        if (wsoAutoEnabled) showToast(tr("tac.toast.wsoAutoTitle"), tr("tac.toast.wsoAutoSub"), "info", 4200);
     });
 
     // ---- 4. Mode Pilih Titik & SEAD Tracker + Respawn Badge ---------------
     function updateSeadButton() {
-        btnSeadMark.textContent = `SAM (${destroyedSites.size})`;
+        btnSeadMark.textContent = tr("tac.samBtn", { n: destroyedSites.size });
         btnSeadMark.classList.toggle("is-sead-active", pickMode === "sead");
     }
 
@@ -1478,12 +1547,10 @@
                 L.marker(ll, {
                     icon: L.divIcon({
                         className: "",
-                        html: `<div class="sam-dead-pin" data-respawn-site="${escapeHtml(site.name)}" title="Respawn timer: ${escapeHtml(siteDisplayName(site))}">${escapeHtml(remText)}</div>`,
-                        iconSize: [44, 20],
-                        iconAnchor: [22, 10]
+                        html: `<div class="sam-dead-pin" data-respawn-site="${escapeHtml(site.name)}" title="${escapeHtml(siteDisplayName(site))}">${escapeHtml(remText)}</div>`,
+                        iconSize: [44, 20], iconAnchor: [22, 10]
                     }),
-                    zIndexOffset: 1500,
-                    interactive: false
+                    zIndexOffset: 1500, interactive: false
                 }).addTo(destroyedLayer);
                 return;
             }
@@ -1494,11 +1561,9 @@
                     icon: L.divIcon({
                         className: "",
                         html: `<div class="site-dmg-pin">${entry.remainingUnits}/${entry.totalUnits}</div>`,
-                        iconSize: [30, 16],
-                        iconAnchor: [15, -8]
+                        iconSize: [30, 16], iconAnchor: [15, -8]
                     }),
-                    zIndexOffset: 1450,
-                    interactive: false
+                    zIndexOffset: 1450, interactive: false
                 }).addTo(destroyedLayer);
             }
         });
@@ -1520,28 +1585,29 @@
         });
 
         if (!nearest || minDist > 6000) {
-            elStatus.innerHTML = "Klik lebih dekat ke ikon <b>SAM / Radar musuh</b>.";
+            elStatus.innerHTML = tr("tac.status.samTooFar");
             return;
         }
 
         const entry = battalionState.sites.get(nearest.name);
+        const sName = escapeHtml(siteDisplayName(nearest));
         if (destroyedSites.has(nearest.name)) {
             destroyedSites.delete(nearest.name);
             respawnTimers.delete(nearest.name);
             if (entry) entry.remainingUnits = entry.totalUnits;
-            elStatus.innerHTML = `<b>${escapeHtml(siteDisplayName(nearest))}</b> diaktifkan kembali.`;
+            elStatus.innerHTML = tr("tac.status.samOn", { name: sName });
         } else {
             destroyedSites.add(nearest.name);
             armRespawnTimer(nearest);
             if (entry) entry.remainingUnits = 0;
-            elStatus.innerHTML = `<b>${escapeHtml(siteDisplayName(nearest))}</b> ditandai <b style="color:#fc8181">HANCUR</b> (timer respawn aktif).`;
+            elStatus.innerHTML = tr("tac.status.samOff", { name: sName });
         }
         threatGridCache.key = null;
         renderDestroyedMarkers();
         renderThreatAndWeaponRings(liveState.connected ? liveState.latlng : null);
 
         if ((startLatLng || liveState.connected) && targetLatLng) {
-            computeAndDrawRoute({ isAuto: true, reason: "SAM diubah" });
+            computeAndDrawRoute({ isAuto: true, reason: tr("tac.reason.samChanged") });
         }
     }
 
@@ -1551,9 +1617,9 @@
         btnTarget.classList.toggle("is-active", pickMode === "target");
         updateSeadButton();
         map.getContainer().style.cursor = pickMode ? "crosshair" : "";
-        if (pickMode === "start") elStatus.innerHTML = "Klik area di peta untuk <b>Titik Start manual</b>.";
-        else if (pickMode === "target") elStatus.innerHTML = liveState.connected ? "Klik <b>Target</b> — rute otomatis nempel di pesawat." : "Klik area untuk <b>Target</b>.";
-        else if (pickMode === "sead") elStatus.innerHTML = "Klik situs <b>SAM/Radar</b> untuk toggle hancur + timer respawn.";
+        if (pickMode === "start") elStatus.innerHTML = tr("tac.status.pickStart");
+        else if (pickMode === "target") elStatus.innerHTML = tr(liveState.connected ? "tac.status.pickTargetLive" : "tac.status.pickTargetOffline");
+        else if (pickMode === "sead") elStatus.innerHTML = tr("tac.status.pickSead");
     }
 
     btnStart.addEventListener("click", () => setPickMode("start"));
@@ -1576,13 +1642,13 @@
         if (pickMode === "sead") { toggleNearestSamDestroyed(event.latlng); return; }
         if (pickMode === "start") {
             startLatLng = event.latlng; setPickMode(null); renderPins(true);
-            elStatus.innerHTML = targetLatLng ? "Start & Target siap! Klik <b>Hitung Rute</b>." : "Start dipasang. Klik <b>2. Set Target</b>.";
+            elStatus.innerHTML = targetLatLng ? tr("tac.status.startReady") : tr("tac.status.startNext");
         } else if (pickMode === "target") {
             targetLatLng = event.latlng; arrivedNotified = false;
             if (liveState.connected && autoRerouteEnabled) startLatLng = null;
             setPickMode(null); renderPins(!liveState.connected);
-            if (startLatLng || liveState.connected) computeAndDrawRoute({ isAuto: false, reason: "Target baru" });
-            else elStatus.innerHTML = "Target dipasang. Klik <b>1. Set Start</b> atau nyalakan <b>Live WT</b>.";
+            if (startLatLng || liveState.connected) computeAndDrawRoute({ isAuto: false, reason: tr("tac.reason.newTarget") });
+            else elStatus.innerHTML = tr("tac.status.targetNext");
         }
     });
 
@@ -1769,7 +1835,7 @@
             const distToTarget = Math.hypot(sx - tx, sz - tz);
             if (distToTarget < nearestTargetDist) {
                 nearestTargetDist = distToTarget;
-                nearestTarget = { tipe: siteDisplayName(site), kategori: cat, jarakDariKlikKm: Number((distToTarget / 1000).toFixed(1)), unit: uniqueUnits };
+                nearestTarget = { site: siteDisplayName(site), category: cat, distKm: Number((distToTarget / 1000).toFixed(1)), units: uniqueUnits };
             }
             if (["shortSams", "longSams", "ewRadars", "airfields", "fleet"].includes(cat)) {
                 let minRouteDist = Infinity;
@@ -1777,11 +1843,11 @@
                     const d = Math.hypot(sx - routeWorld[i][0], sz - routeWorld[i][1]);
                     if (d < minRouteDist) minRouteDist = d;
                 }
-                if (minRouteDist <= 18000) threats.push({ situs: siteDisplayName(site), jarakTerdekatDariRuteKm: Number((minRouteDist / 1000).toFixed(1)), unit: uniqueUnits });
+                if (minRouteDist <= 18000) threats.push({ site: siteDisplayName(site), minDistFromRouteKm: Number((minRouteDist / 1000).toFixed(1)), units: uniqueUnits });
             }
         });
-        threats.sort((a, b) => a.jarakTerdekatDariRuteKm - b.jarakTerdekatDariRuteKm);
-        return { targetTerdekat: nearestTargetDist <= 5000 ? nearestTarget : "Titik kustom di peta", ancamanAktifDiSekitarRute: threats.slice(0, 6), situsSamSudahHancur: destroyedList };
+        threats.sort((a, b) => a.minDistFromRouteKm - b.minDistFromRouteKm);
+        return { nearestTarget: nearestTargetDist <= 5000 ? nearestTarget : tr("tac.customTarget"), activeThreatsNearRoute: threats.slice(0, 6), destroyedSamSites: destroyedList };
     }
 
     function computeAndDrawRoute(opts = {}) {
@@ -1789,8 +1855,8 @@
         const usingLiveOrigin = liveState.connected && (autoRerouteEnabled || !startLatLng);
         const origin = usingLiveOrigin ? (playerAnim.active ? L.latLng(playerAnim.currLat, playerAnim.currLng) : liveState.latlng) : startLatLng;
 
-        if (!origin || !targetLatLng) { if (!isAuto) elStatus.innerHTML = "Tentukan <b>Target</b> dulu."; return; }
-        if (!globalSiteData.length) { if (!isAuto) elStatus.innerHTML = "Data peta masih dimuat..."; return; }
+        if (!origin || !targetLatLng) { if (!isAuto) elStatus.innerHTML = tr("tac.status.needTarget"); return; }
+        if (!globalSiteData.length) { if (!isAuto) elStatus.innerHTML = tr("tac.status.loadingMap"); return; }
         if (isComputingRoute) return;
 
         const enemyTeam = Number(selEnemy.value) === 2 ? 2 : 1;
@@ -1798,14 +1864,14 @@
         const initHeading = usingLiveOrigin ? liveState.heading : null;
 
         isComputingRoute = true;
-        if (!isAuto) { elStatus.innerHTML = "Menghitung jalur terbaik..."; btnAi.disabled = true; }
+        if (!isAuto) { elStatus.innerHTML = tr("tac.status.calcBusy"); btnAi.disabled = true; }
 
         const execute = () => {
             try {
                 const { cost, cover, cellPixels } = getThreatCostGrid(enemyTeam, altAgl, mode);
                 const clamp = v => Math.min(GRID_SIZE - 1, Math.max(0, Math.floor(v / cellPixels)));
                 const pathIdx = runAStar(clamp(origin.lng), clamp(origin.lat), clamp(targetLatLng.lng), clamp(targetLatLng.lat), cost, initHeading);
-                if (!pathIdx || !pathIdx.length) { if (!isAuto) elStatus.innerHTML = "Gagal menemukan rute."; return; }
+                if (!pathIdx || !pathIdx.length) { if (!isAuto) elStatus.innerHTML = tr("tac.status.calcFail"); return; }
 
                 let safeCount = 0, radarCount = 0, samCount = 0;
                 const rawLatLngs = [origin];
@@ -1828,23 +1894,31 @@
                 const totalSteps = Math.max(1, safeCount + radarCount + samCount);
                 const safePct = Math.round((safeCount / totalSteps) * 100), samPct = Math.round((samCount / totalSteps) * 100);
                 const etaSec = Math.round(distMeters / ((liveState.connected ? Math.max(300, liveState.tasKmh) : 900) / 3.6));
-                const etaText = `${Math.floor(etaSec / 60)}m ${etaSec % 60}d`;
+                const etaText = `${Math.floor(etaSec / 60)}m ${etaSec % 60}s`;
 
                 renderPins(!usingLiveOrigin);
                 routeLineBg = L.polyline(latlngs, { color: "#0f111a", weight: 7, opacity: 0.72, interactive: false }).addTo(routeLayer);
                 routeLineFg = L.polyline(latlngs, { color: usingLiveOrigin ? "#4fd1c5" : "#00f5d4", weight: 3.5, opacity: 0.98, dashArray: "10, 6", interactive: false }).addTo(routeLayer);
 
                 const reasonTag = reason ? ` · <i>${escapeHtml(reason)}</i>` : "";
-                elStatus.innerHTML = `<b>Jarak:</b> ${formatDistance(distMeters)} · <b>ETA:</b> ~${etaText}${reasonTag}<br><b>Aman/Tertutup Bukit:</b> ${safePct}% · <b style="color:#fc8181">Zona SAM:</b> ${samPct}%`;
+                elStatus.innerHTML = tr("tac.status.routeStats", { dist: formatDistance(distMeters), eta: etaText, reason: reasonTag, safe: safePct, sam: samPct });
 
                 const tactical = collectTacticalContext(latlngs, targetLatLng, enemyTeam);
                 const navToTarget = usingLiveOrigin ? bearingAndClockText(origin, targetLatLng, liveState.heading) : null;
                 lastRouteSummary = {
-                    peta: activeMapDefinition().label, skenario: presetDisplayName(selectedPresetId()),
-                    musuh: enemyTeam === 1 ? "REDFOR" : "BLUFOR", modeRute: mode, senjata: selWeapon.value,
-                    ketinggianRencanaAGL_m: altAgl, jarakKm: Number((distMeters / 1000).toFixed(1)),
-                    estimasiWaktu: etaText, persenAmanTerrainMasking: safePct, persenMasukZonaSAM: samPct,
-                    arahTargetDariHidung: navToTarget ? `${navToTarget.bearing}° (${navToTarget.dir})` : null, ...tactical
+                    lang: detectCurrentLang(),
+                    map: activeMapDefinition().label,
+                    scenario: presetDisplayName(selectedPresetId()),
+                    enemy: enemyTeam === 1 ? "REDFOR" : "BLUFOR",
+                    routeMode: mode,
+                    weapon: selWeapon.value,
+                    plannedAltAGL_m: altAgl,
+                    distanceKm: Number((distMeters / 1000).toFixed(1)),
+                    eta: etaText,
+                    terrainMaskedPct: safePct,
+                    samZonePct: samPct,
+                    targetBearingFromNose: navToTarget ? `${navToTarget.bearing}° (${navToTarget.dir})` : null,
+                    ...tactical
                 };
                 btnAi.disabled = false;
 
@@ -1861,7 +1935,7 @@
         if (isAuto) execute(); else setTimeout(execute, 15);
     }
 
-    // ---- 6. Gemini WSO AI -------------------------------------------------
+    // ---- 6. Gemini WSO AI (Multi-Language) ----------------------------------
     function formatAiText(raw) {
         return escapeHtml(raw).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\n/g, "<br>");
     }
@@ -1869,25 +1943,26 @@
     async function requestWsoBriefing(isAuto = false) {
         if (!lastRouteSummary || wsoState.busy) return;
         wsoState.busy = true; btnAi.disabled = true;
-        btnAi.textContent = isAuto ? "WSO Koreksi..." : "WSO Menganalisis...";
+        btnAi.textContent = tr(isAuto ? "tac.wsoAutoBusy" : "tac.wsoBusy");
         elAiBox.hidden = false;
-        if (!isAuto) elAiBox.innerHTML = "<i>Menghubungi WSO AI (Gemini)...</i>";
+        if (!isAuto) elAiBox.innerHTML = `<i>${escapeHtml(tr("tac.wso.connecting"))}</i>`;
         try {
-            const resp = await nativeFetch("/ai-wso", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(lastRouteSummary) });
+            const payload = { ...lastRouteSummary, lang: detectCurrentLang() };
+            const resp = await nativeFetch("/ai-wso", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
             const data = await resp.json();
-            if (!resp.ok || data.error) elAiBox.innerHTML = `<span style="color:#fc8181"><b>Error:</b> ${escapeHtml(data.error || "Gagal memanggil AI")}</span>`;
+            if (!resp.ok || data.error) elAiBox.innerHTML = `<span style="color:#fc8181"><b>Error:</b> ${escapeHtml(data.error || "AI Error")}</span>`;
             else {
-                const header = isAuto ? `<div style="color:#4fd1c5;font-size:10px;font-weight:800;margin-bottom:3px">⚡ KOREKSI OTOMATIS WSO</div>` : "";
-                elAiBox.innerHTML = header + formatAiText(data.briefing || "Tidak ada respon.");
-                if (isAuto) showToast("WSO AI Koreksi", "Briefing rute terbaru diperbarui.", "info", 3800);
+                const header = isAuto ? `<div style="color:#4fd1c5;font-size:10px;font-weight:800;margin-bottom:3px">${escapeHtml(tr("tac.wso.autoHdr"))}</div>` : "";
+                elAiBox.innerHTML = header + formatAiText(data.briefing || tr("tac.wso.noResp"));
+                if (isAuto) showToast(tr("tac.toast.wsoUpdTitle"), tr("tac.toast.wsoUpdSub"), "info", 3800);
             }
         } catch (err) {
-            elAiBox.innerHTML = `<span style="color:#fc8181"><b>Error koneksi:</b> Pastikan server.py jalan.</span>`;
-        } finally { wsoState.busy = false; btnAi.disabled = false; btnAi.textContent = "Briefing WSO AI"; }
+            elAiBox.innerHTML = `<span style="color:#fc8181"><b>Error:</b> ${escapeHtml(tr("tac.wso.connErr"))}</span>`;
+        } finally { wsoState.busy = false; btnAi.disabled = false; btnAi.textContent = tr("tac.wsoBrief"); }
     }
 
     btnAi.addEventListener("click", () => requestWsoBriefing(false));
-    btnCalc.addEventListener("click", () => computeAndDrawRoute({ isAuto: false, reason: "Manual" }));
+    btnCalc.addEventListener("click", () => computeAndDrawRoute({ isAuto: false, reason: tr("tac.reason.manual") }));
     btnClear.addEventListener("click", () => {
         startLatLng = null; targetLatLng = null; currentRouteLatLngs = [];
         routeLineBg = null; routeLineFg = null; routeUsingLiveOrigin = false;
@@ -1898,6 +1973,8 @@
         renderThreatAndWeaponRings(liveState.connected ? liveState.latlng : null);
         btnAi.disabled = true; elDirector.hidden = true; elAiBox.hidden = true; elAiBox.innerHTML = "";
         setPickMode(null); routeLayer.clearLayers();
-        elStatus.innerHTML = "Rute, ring, & timer respawn dibersihkan.";
+        elStatus.innerHTML = tr("tac.status.cleared");
     });
+
+    applyLanguageUI(true);
 })();
